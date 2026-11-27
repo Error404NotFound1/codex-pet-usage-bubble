@@ -349,7 +349,8 @@ private final class UsageView: NSView {
             drawCenteredStatus("Retrying…", color: .systemOrange)
         case .ready(let snapshot):
             drawMetric(snapshot.fiveHour, title: "5h", y: 38)
-            drawMetric(snapshot.weekly, title: "7d", y: 15)
+            let weeklyTitle = Locale.preferredLanguages.first?.hasPrefix("zh") == true ? "周" : "7d"
+            drawMetric(snapshot.weekly, title: weeklyTitle, y: 15)
 
             NSColor.white.withAlphaComponent(0.10).setFill()
             NSBezierPath(roundedRect: NSRect(x: 11, y: 36, width: bounds.width - 22, height: 1), xRadius: 0.5, yRadius: 0.5).fill()
@@ -402,6 +403,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     private var usageView: UsageView!
     private var anchorTimer: Timer?
     private var lastPersistedPetRead = Date.distantPast
+    private var lastGlobalStateModificationDate: Date?
+    private var cachedUsesCenteredCoordinates: Bool?
     private var cachedPersistedPetFrame: NSRect?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -463,22 +466,36 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func petFrame() -> NSRect? {
         guard !NSRunningApplication.runningApplications(withBundleIdentifier: "com.openai.codex").isEmpty else {
+            lastGlobalStateModificationDate = nil
+            cachedUsesCenteredCoordinates = nil
             cachedPersistedPetFrame = nil
             return nil
         }
 
         let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
         guard let primary = NSScreen.screens.first else { return nil }
+        var usesCenteredCoordinates = false
 
         if let windows = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] {
             for window in windows {
                 guard let owner = window[kCGWindowOwnerName as String] as? String,
                       owner == "ChatGPT" || owner == "Codex",
-                      (window[kCGWindowLayer as String] as? NSNumber)?.intValue == 2,
                       (window[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue == true,
                       ((window[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 0) > 0.01,
                       let bounds = window[kCGWindowBounds as String] as? [String: Any],
-                      let cgFrame = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+                      let cgFrame = CGRect(dictionaryRepresentation: bounds as CFDictionary) else { continue }
+
+                let layer = (window[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+
+                // Recent ChatGPT builds host the pet inside a large transparent layer-3
+                // window. Its persisted x/y values represent the mascot center.
+                if layer == 3, cgFrame.width > 300, cgFrame.height > 300 {
+                    usesCenteredCoordinates = true
+                    continue
+                }
+
+                // Older builds exposed the pet as its own compact layer-2 window.
+                guard layer == 2,
                       cgFrame.width >= 120, cgFrame.width <= 240,
                       cgFrame.height >= 120, cgFrame.height <= 260 else { continue }
 
@@ -491,37 +508,85 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        return persistedPetFrame(primaryScreen: primary)
+        return persistedPetFrame(
+            primaryScreen: primary,
+            coordinatesAreCenter: usesCenteredCoordinates
+        )
     }
 
-    private func persistedPetFrame(primaryScreen: NSScreen) -> NSRect? {
+    private func persistedPetFrame(
+        primaryScreen: NSScreen,
+        coordinatesAreCenter: Bool
+    ) -> NSRect? {
         let now = Date()
-        if now.timeIntervalSince(lastPersistedPetRead) < 0.25 {
+        if now.timeIntervalSince(lastPersistedPetRead) < 0.1,
+           cachedUsesCenteredCoordinates == coordinatesAreCenter {
             return cachedPersistedPetFrame
         }
         lastPersistedPetRead = now
 
         let stateURL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".codex/.codex-global-state.json")
+
+        let attributes = try? FileManager.default.attributesOfItem(atPath: stateURL.path)
+        let modificationDate = attributes?[.modificationDate] as? Date
+        if modificationDate == lastGlobalStateModificationDate,
+           cachedUsesCenteredCoordinates == coordinatesAreCenter {
+            return cachedPersistedPetFrame
+        }
+
         guard let data = try? Data(contentsOf: stateURL),
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              root["electron-avatar-overlay-open"] as? Bool == true,
-              let bounds = root["electron-avatar-overlay-bounds"] as? [String: Any],
-              let x = (bounds["x"] as? NSNumber)?.doubleValue,
-              let y = (bounds["y"] as? NSNumber)?.doubleValue else {
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return cachedPersistedPetFrame
+        }
+
+        lastGlobalStateModificationDate = modificationDate
+        cachedUsesCenteredCoordinates = coordinatesAreCenter
+
+        guard root["electron-avatar-overlay-open"] as? Bool == true,
+              let bounds = root["electron-avatar-overlay-bounds"] as? [String: Any] else {
             cachedPersistedPetFrame = nil
             return nil
         }
 
-        let mascotSize = NSSize(width: 112, height: 121)
+        let position = bounds["mascot"] as? [String: Any] ?? bounds
+        guard let x = (position["x"] as? NSNumber)?.doubleValue,
+              let y = (position["y"] as? NSNumber)?.doubleValue else {
+            return cachedPersistedPetFrame
+        }
+
+        let mascotSize = coordinatesAreCenter
+            ? configuredMascotSize()
+            : NSSize(width: 112, height: 121)
+        let screenX = coordinatesAreCenter ? x - mascotSize.width / 2 : x
+        let screenY = coordinatesAreCenter ? y - mascotSize.height / 2 : y
         let frame = NSRect(
-            x: x,
-            y: primaryScreen.frame.maxY - y - mascotSize.height,
+            x: screenX,
+            y: primaryScreen.frame.maxY - screenY - mascotSize.height,
             width: mascotSize.width,
             height: mascotSize.height
         )
         cachedPersistedPetFrame = frame
         return frame
+    }
+
+    private func configuredMascotSize() -> NSSize {
+        let configURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".codex/config.toml")
+        let configuredWidth = (try? String(contentsOf: configURL, encoding: .utf8))?
+            .split(whereSeparator: \Character.isNewline)
+            .first { $0.trimmingCharacters(in: .whitespaces).hasPrefix("avatar-overlay-mascot-width-px") }
+            .flatMap { line -> CGFloat? in
+                guard let separator = line.firstIndex(of: "=") else { return nil }
+                let rawValue = line[line.index(after: separator)...]
+                    .trimmingCharacters(in: .whitespaces)
+                guard let value = Double(rawValue) else { return nil }
+                return CGFloat(min(224, max(80, value)))
+            }
+
+        let width = configuredWidth ?? 80
+        let height = ceil(width * 208 / 192)
+        return NSSize(width: width, height: height)
     }
 
 }
