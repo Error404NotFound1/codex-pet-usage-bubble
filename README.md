@@ -8,7 +8,7 @@ A tiny macOS overlay that follows the floating pet in the ChatGPT desktop app an
 
 - Displays the real remaining five-hour and weekly Codex allowances.
 - Refreshes every five seconds through the local authenticated Codex service.
-- Follows the floating pet every 0.1 seconds across apps and displays.
+- Checks the floating pet's position every 0.1 seconds. Native window movement keeps the bubble aligned during a drag, and the saved position reconciles it after release.
 - Supports both legacy compact pet windows and the current centered-coordinate overlay, including custom pet sizes.
 - Appears and disappears with the pet.
 - Runs silently without using menu bar space.
@@ -51,7 +51,7 @@ The uninstaller stops the service and moves the installed app and LaunchAgent to
 
 ## How it works
 
-The app launches the Codex service bundled with the ChatGPT desktop app and requests `account/rateLimits/read` every five seconds. It converts the returned used percentages into remaining percentages. Pet visibility, position, coordinate mode, and configured size are read from local ChatGPT state; the bubble is a click-through native `NSPanel` positioned above the pet.
+The app launches the Codex service bundled with the ChatGPT desktop app and requests `account/rateLimits/read` every five seconds. It converts the returned used percentages into remaining percentages. The click-through bubble is positioned using macOS window geometry and local pet settings. It reads the current SQLite state in read-only mode and still supports the legacy JSON state.
 
 No network requests are made directly by this app. Account access remains inside the locally authenticated Codex service.
 
@@ -66,7 +66,7 @@ No network requests are made directly by this app. Account access remains inside
 open "build/Pet Usage Bubble.app"
 ```
 
-The project intentionally uses AppKit and Foundation only; there are no third-party dependencies.
+The project uses macOS system frameworks and SQLite, with no third-party dependencies.
 
 ## License
 

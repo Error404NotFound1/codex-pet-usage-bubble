@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import SQLite3
 
 // A tiny, click-through macOS overlay that follows the ChatGPT desktop pet
 // and displays the remaining Codex five-hour and weekly usage allowances.
@@ -397,12 +398,82 @@ private extension NSFont {
     }
 }
 
+private final class PetStateDatabase {
+    struct Snapshot {
+        let isOpen: Bool
+        let bounds: [String: Any]?
+    }
+
+    private let path = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent(".codex/.codex-global-state.sqlite").path
+    private var connection: OpaquePointer?
+    private var query: OpaquePointer?
+
+    deinit {
+        sqlite3_finalize(query)
+        sqlite3_close(connection)
+    }
+
+    func read() -> Snapshot? {
+        if query == nil { open() }
+        guard let query else { return nil }
+        defer { sqlite3_reset(query) }
+
+        var isOpen: Bool?
+        var bounds: [String: Any]?
+        var result = sqlite3_step(query)
+        while result == SQLITE_ROW {
+            if let key = sqlite3_column_text(query, 0), let value = sqlite3_column_text(query, 1) {
+                let text = String(cString: value)
+                switch String(cString: key) {
+                case "electron-avatar-overlay-open":
+                    isOpen = text == "true"
+                case "electron-avatar-overlay-bounds":
+                    bounds = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any]
+                default:
+                    break
+                }
+            }
+            result = sqlite3_step(query)
+        }
+        guard result == SQLITE_DONE, let isOpen else { return nil }
+        return Snapshot(isOpen: isOpen, bounds: bounds)
+    }
+
+    private func open() {
+        guard FileManager.default.fileExists(atPath: path) else { return }
+        var database: OpaquePointer?
+        guard sqlite3_open_v2(path, &database, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
+            sqlite3_close(database)
+            return
+        }
+        let sql = """
+            SELECT key, value FROM settings
+            WHERE scope = 'global'
+              AND key IN ('electron-avatar-overlay-open', 'electron-avatar-overlay-bounds')
+            """
+        if sqlite3_prepare_v2(database, sql, -1, &query, nil) == SQLITE_OK {
+            connection = database
+        } else {
+            sqlite3_close(database)
+        }
+    }
+}
+
 private final class AppDelegate: NSObject, NSApplicationDelegate {
+    private struct OverlayAnchor {
+        let windowID: CGWindowID
+        let windowFrame: CGRect
+        let savedPetFrame: NSRect
+    }
+
     private let client = UsageClient()
+    private let petStateDatabase = PetStateDatabase()
     private var panel: NSPanel!
     private var usageView: UsageView!
     private var anchorTimer: Timer?
-    private var lastPersistedPetRead = Date.distantPast
+    private var databaseSnapshot: PetStateDatabase.Snapshot?
+    private var overlayAnchor: OverlayAnchor?
     private var lastGlobalStateModificationDate: Date?
     private var cachedUsesCenteredCoordinates: Bool?
     private var cachedPersistedPetFrame: NSRect?
@@ -465,7 +536,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func petFrame() -> NSRect? {
-        guard !NSRunningApplication.runningApplications(withBundleIdentifier: "com.openai.codex").isEmpty else {
+        let apps = NSRunningApplication.runningApplications(withBundleIdentifier: "com.openai.codex")
+        guard !apps.isEmpty else {
+            overlayAnchor = nil
+            databaseSnapshot = nil
             lastGlobalStateModificationDate = nil
             cachedUsesCenteredCoordinates = nil
             cachedPersistedPetFrame = nil
@@ -474,12 +548,13 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
         guard let primary = NSScreen.screens.first else { return nil }
-        var usesCenteredCoordinates = false
+        var overlay: (id: CGWindowID, frame: CGRect)?
+        if let snapshot = petStateDatabase.read() { databaseSnapshot = snapshot }
 
         if let windows = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] {
             for window in windows {
-                guard let owner = window[kCGWindowOwnerName as String] as? String,
-                      owner == "ChatGPT" || owner == "Codex",
+                guard let pid = (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                      apps.contains(where: { $0.processIdentifier == pid }),
                       (window[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue == true,
                       ((window[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 0) > 0.01,
                       let bounds = window[kCGWindowBounds as String] as? [String: Any],
@@ -487,10 +562,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 
                 let layer = (window[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
 
-                // Recent ChatGPT builds host the pet inside a large transparent layer-3
-                // window. Its persisted x/y values represent the mascot center.
-                if layer == 3, cgFrame.width > 300, cgFrame.height > 300 {
-                    usesCenteredCoordinates = true
+                if layer == 3, cgFrame.width > 300, cgFrame.height > 300,
+                   let id = (window[kCGWindowNumber as String] as? NSNumber)?.uint32Value {
+                    if overlay == nil { overlay = (id, cgFrame) }
                     continue
                 }
 
@@ -499,6 +573,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
                       cgFrame.width >= 120, cgFrame.width <= 240,
                       cgFrame.height >= 120, cgFrame.height <= 260 else { continue }
 
+                overlayAnchor = nil
                 return NSRect(
                     x: cgFrame.minX,
                     y: primary.frame.maxY - cgFrame.maxY,
@@ -508,23 +583,39 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        return persistedPetFrame(
-            primaryScreen: primary,
-            coordinatesAreCenter: usesCenteredCoordinates
+        let savedPetFrame: NSRect?
+        if let databaseSnapshot {
+            savedPetFrame = databaseSnapshot.isOpen && overlay != nil
+                ? frameFromBounds(databaseSnapshot.bounds, primaryScreen: primary, coordinatesAreCenter: true)
+                : nil
+        } else {
+            savedPetFrame = persistedPetFrame(primaryScreen: primary, coordinatesAreCenter: overlay != nil)
+        }
+
+        guard let savedPetFrame, let overlay else {
+            overlayAnchor = nil
+            return savedPetFrame
+        }
+        // Native dragging moves the window before Codex saves the new mascot position.
+        if let anchor = overlayAnchor,
+           anchor.windowID == overlay.id,
+           anchor.windowFrame.size == overlay.frame.size,
+           anchor.savedPetFrame == savedPetFrame {
+            return savedPetFrame.offsetBy(
+                dx: overlay.frame.minX - anchor.windowFrame.minX,
+                dy: anchor.windowFrame.minY - overlay.frame.minY
+            )
+        }
+        overlayAnchor = OverlayAnchor(
+            windowID: overlay.id, windowFrame: overlay.frame, savedPetFrame: savedPetFrame
         )
+        return savedPetFrame
     }
 
     private func persistedPetFrame(
         primaryScreen: NSScreen,
         coordinatesAreCenter: Bool
     ) -> NSRect? {
-        let now = Date()
-        if now.timeIntervalSince(lastPersistedPetRead) < 0.1,
-           cachedUsesCenteredCoordinates == coordinatesAreCenter {
-            return cachedPersistedPetFrame
-        }
-        lastPersistedPetRead = now
-
         let stateURL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".codex/.codex-global-state.json")
 
@@ -543,16 +634,23 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         lastGlobalStateModificationDate = modificationDate
         cachedUsesCenteredCoordinates = coordinatesAreCenter
 
-        guard root["electron-avatar-overlay-open"] as? Bool == true,
-              let bounds = root["electron-avatar-overlay-bounds"] as? [String: Any] else {
-            cachedPersistedPetFrame = nil
-            return nil
-        }
+        cachedPersistedPetFrame = root["electron-avatar-overlay-open"] as? Bool == true
+            ? frameFromBounds(root["electron-avatar-overlay-bounds"] as? [String: Any],
+                              primaryScreen: primaryScreen, coordinatesAreCenter: coordinatesAreCenter)
+            : nil
+        return cachedPersistedPetFrame
+    }
 
+    private func frameFromBounds(
+        _ bounds: [String: Any]?,
+        primaryScreen: NSScreen,
+        coordinatesAreCenter: Bool
+    ) -> NSRect? {
+        guard let bounds else { return nil }
         let position = bounds["mascot"] as? [String: Any] ?? bounds
         guard let x = (position["x"] as? NSNumber)?.doubleValue,
               let y = (position["y"] as? NSNumber)?.doubleValue else {
-            return cachedPersistedPetFrame
+            return nil
         }
 
         let mascotSize = coordinatesAreCenter
@@ -560,14 +658,12 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             : NSSize(width: 112, height: 121)
         let screenX = coordinatesAreCenter ? x - mascotSize.width / 2 : x
         let screenY = coordinatesAreCenter ? y - mascotSize.height / 2 : y
-        let frame = NSRect(
+        return NSRect(
             x: screenX,
             y: primaryScreen.frame.maxY - screenY - mascotSize.height,
             width: mascotSize.width,
             height: mascotSize.height
         )
-        cachedPersistedPetFrame = frame
-        return frame
     }
 
     private func configuredMascotSize() -> NSSize {

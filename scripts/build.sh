@@ -24,6 +24,7 @@ xcrun swiftc \
   -O \
   -framework AppKit \
   -framework Foundation \
+  -lsqlite3 \
   "${PROJECT_DIR}/Sources/PetUsageBubble/main.swift" \
   -o "${MACOS_DIR}/PetUsageBubble"
 
