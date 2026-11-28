@@ -7,9 +7,9 @@ A tiny macOS overlay that follows the floating pet in the ChatGPT desktop app an
 ## Features
 
 - Displays the real remaining five-hour and weekly Codex allowances.
-- Refreshes every five seconds through the local authenticated Codex service.
-- Checks the floating pet's position every 0.1 seconds. Native window movement keeps the bubble aligned during a drag, and the saved position reconciles it after release.
-- Supports both legacy compact pet windows and the current centered-coordinate overlay, including custom pet sizes.
+- Refreshes every five seconds while the bubble is visible through the local authenticated Codex service.
+- Checks the pet's position every 0.1 seconds while dragging and about once per second while idle.
+- Supports legacy compact pet windows and current transparent overlays, including custom pet sizes.
 - Appears and disappears with the pet.
 - Runs silently without using menu bar space.
 - Starts automatically at login.

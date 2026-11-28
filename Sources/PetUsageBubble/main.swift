@@ -27,6 +27,7 @@ private enum UsageState {
 private final class UsageClient {
     var onState: ((UsageState) -> Void)?
 
+    private var isActive = false
     private var process: Process?
     private var input: FileHandle?
     private var timer: Timer?
@@ -39,13 +40,18 @@ private final class UsageClient {
     private var lineBuffer = Data()
 
     func start() {
+        guard !isActive else { return }
+        isActive = true
         DispatchQueue.main.async { [weak self] in
-            self?.onState?(.loading("Connecting…"))
+            guard let self, self.isActive else { return }
+            self.onState?(.loading("Connecting…"))
         }
         launchServer()
     }
 
     func stop() {
+        guard isActive else { return }
+        isActive = false
         timer?.invalidate()
         timer = nil
         restartWorkItem?.cancel()
@@ -91,7 +97,7 @@ private final class UsageClient {
     }
 
     private func launchServer() {
-        guard process?.isRunning != true else { return }
+        guard isActive, process?.isRunning != true else { return }
         restartWorkItem?.cancel()
         timer?.invalidate()
         timer = nil
@@ -112,14 +118,20 @@ private final class UsageClient {
         process.standardOutput = stdout
         process.standardError = stderr
         process.standardInput = stdin
-        process.terminationHandler = { [weak self] _ in
-            DispatchQueue.main.async { self?.serverStopped() }
+        process.terminationHandler = { [weak self] stopped in
+            DispatchQueue.main.async {
+                guard let self, self.process === stopped else { return }
+                self.serverStopped()
+            }
         }
 
-        stdout.fileHandleForReading.readabilityHandler = { [weak self] handle in
+        stdout.fileHandleForReading.readabilityHandler = { [weak self, weak process] handle in
             let data = handle.availableData
             guard !data.isEmpty else { return }
-            self?.consume(data)
+            DispatchQueue.main.async {
+                guard let self, let process, self.process === process else { return }
+                self.consume(data)
+            }
         }
         // Drain diagnostics so a full pipe can never stall the local service.
         stderr.fileHandleForReading.readabilityHandler = { handle in
@@ -145,9 +157,10 @@ private final class UsageClient {
                     "capabilities": ["experimentalApi": true]
                 ]
             ])
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-                self?.requestUsage()
-                self?.installTimer()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self, weak process] in
+                guard let self, let process, self.process === process else { return }
+                self.requestUsage()
+                self.installTimer()
             }
         } catch {
             emitError("Unable to start the usage service", last: lastSuccess)
@@ -272,11 +285,9 @@ private final class UsageClient {
             fetchedAt: Date(),
             plan: payload["planType"] as? String
         )
-        DispatchQueue.main.async { [weak self] in
-            self?.lastResponseAt = snapshot.fetchedAt
-            self?.lastSuccess = snapshot.fetchedAt
-            self?.onState?(.ready(snapshot))
-        }
+        lastResponseAt = snapshot.fetchedAt
+        lastSuccess = snapshot.fetchedAt
+        onState?(.ready(snapshot))
     }
 
     private func emitError(_ message: String, last: Date?) {
@@ -301,7 +312,14 @@ private final class UsageClient {
 }
 
 private final class UsageView: NSView {
-    var state: UsageState = .loading("Connecting…") { didSet { needsDisplay = true } }
+    var state: UsageState = .loading("Connecting…") {
+        didSet {
+            if case .ready(let old) = oldValue, case .ready(let new) = state,
+               old.fiveHour?.remaining == new.fiveHour?.remaining,
+               old.weekly?.remaining == new.weekly?.remaining { return }
+            needsDisplay = true
+        }
+    }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -469,9 +487,20 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private let client = UsageClient()
     private let petStateDatabase = PetStateDatabase()
+    private let headCenterFraction: CGFloat = {
+        let value = (Bundle.main.object(forInfoDictionaryKey: "PetBubbleHeadCenterFraction") as? NSNumber)?.doubleValue
+        guard let value, (0...1).contains(value) else { return 0.5 }
+        return CGFloat(value)
+    }()
     private var panel: NSPanel!
     private var usageView: UsageView!
     private var anchorTimer: Timer?
+    private var lastAnchorCheck = -Double.infinity
+    private var followUntil = -Double.infinity
+    private var lastPetFrame: NSRect?
+    private var lastPointer: NSPoint?
+    private var lastMascotSizeCheck = -Double.infinity
+    private var mascotSize = NSSize(width: 112, height: 122)
     private var databaseSnapshot: PetStateDatabase.Snapshot?
     private var overlayAnchor: OverlayAnchor?
     private var lastGlobalStateModificationDate: Date?
@@ -484,13 +513,12 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         client.onState = { [weak self] state in
             self?.usageView.state = state
         }
-        client.start()
         anchorTimer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
-            self?.anchorBubbleToPet()
+            self?.trackPet()
         }
         anchorTimer?.tolerance = 0.01
         if let anchorTimer { RunLoop.main.add(anchorTimer, forMode: .common) }
-        anchorBubbleToPet()
+        trackPet()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -520,19 +548,44 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.orderOut(nil)
     }
 
-    private func anchorBubbleToPet() {
-        guard let petFrame = petFrame() else {
-            panel.orderOut(nil)
+    private func trackPet() {
+        let now = ProcessInfo.processInfo.systemUptime
+        if let lastPetFrame {
+            let pointer = NSEvent.mouseLocation
+            let hitArea = lastPetFrame.insetBy(dx: -8, dy: -8)
+            if NSEvent.pressedMouseButtons & 1 != 0,
+               now < followUntil || hitArea.contains(pointer) || lastPointer.map(hitArea.contains) == true {
+                // Keep following briefly after release while the pet finishes moving.
+                followUntil = now + 1
+            }
+            lastPointer = pointer
+        } else {
+            lastPointer = nil
+        }
+
+        // In the idle path, avoid asking WindowServer for a window list every timer tick.
+        guard now < followUntil || now - lastAnchorCheck >= 1 else { return }
+        lastAnchorCheck = now
+        let petFrame = petFrame()
+        lastPetFrame = petFrame
+        guard let petFrame else {
+            if panel.isVisible {
+                panel.orderOut(nil)
+                client.stop()
+            }
             return
         }
         let target = NSPoint(
-            x: petFrame.midX - panel.frame.width / 2,
+            x: petFrame.minX + petFrame.width * headCenterFraction - panel.frame.width / 2,
             y: petFrame.maxY + 4
         )
         if abs(panel.frame.origin.x - target.x) > 1 || abs(panel.frame.origin.y - target.y) > 1 {
             panel.setFrameOrigin(target)
         }
-        if !panel.isVisible { panel.orderFrontRegardless() }
+        if !panel.isVisible {
+            panel.orderFrontRegardless()
+            client.start()
+        }
     }
 
     private func petFrame() -> NSRect? {
@@ -586,7 +639,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         let savedPetFrame: NSRect?
         if let databaseSnapshot {
             savedPetFrame = databaseSnapshot.isOpen && overlay != nil
-                ? frameFromBounds(databaseSnapshot.bounds, primaryScreen: primary, coordinatesAreCenter: true)
+                ? frameFromBounds(databaseSnapshot.bounds, primaryScreen: primary,
+                                  mascotSize: configuredMascotSize(), coordinatesAreCenter: false)
                 : nil
         } else {
             savedPetFrame = persistedPetFrame(primaryScreen: primary, coordinatesAreCenter: overlay != nil)
@@ -636,7 +690,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 
         cachedPersistedPetFrame = root["electron-avatar-overlay-open"] as? Bool == true
             ? frameFromBounds(root["electron-avatar-overlay-bounds"] as? [String: Any],
-                              primaryScreen: primaryScreen, coordinatesAreCenter: coordinatesAreCenter)
+                              primaryScreen: primaryScreen,
+                              mascotSize: coordinatesAreCenter ? configuredMascotSize() : NSSize(width: 112, height: 121),
+                              coordinatesAreCenter: coordinatesAreCenter)
             : nil
         return cachedPersistedPetFrame
     }
@@ -644,6 +700,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     private func frameFromBounds(
         _ bounds: [String: Any]?,
         primaryScreen: NSScreen,
+        mascotSize: NSSize,
         coordinatesAreCenter: Bool
     ) -> NSRect? {
         guard let bounds else { return nil }
@@ -653,9 +710,6 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             return nil
         }
 
-        let mascotSize = coordinatesAreCenter
-            ? configuredMascotSize()
-            : NSSize(width: 112, height: 121)
         let screenX = coordinatesAreCenter ? x - mascotSize.width / 2 : x
         let screenY = coordinatesAreCenter ? y - mascotSize.height / 2 : y
         return NSRect(
@@ -667,6 +721,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func configuredMascotSize() -> NSSize {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastMascotSizeCheck >= 1 else { return mascotSize }
+        lastMascotSizeCheck = now
         let configURL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".codex/config.toml")
         let configuredWidth = (try? String(contentsOf: configURL, encoding: .utf8))?
@@ -680,9 +737,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
                 return CGFloat(min(224, max(80, value)))
             }
 
-        let width = configuredWidth ?? 80
+        let width = configuredWidth ?? 112
         let height = ceil(width * 208 / 192)
-        return NSSize(width: width, height: height)
+        mascotSize = NSSize(width: width, height: height)
+        return mascotSize
     }
 
 }
