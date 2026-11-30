@@ -485,6 +485,19 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         let savedPetFrame: NSRect
     }
 
+    private struct SpaceTransition {
+        let settleAfter: TimeInterval
+        var sample: (frame: NSRect?, time: TimeInterval)?
+
+        mutating func isSettled(frame: NSRect?, now: TimeInterval) -> Bool {
+            if let sample, sample.frame == frame {
+                return now - sample.time >= 0.08
+            }
+            sample = (frame, now)
+            return false
+        }
+    }
+
     private let client = UsageClient()
     private let petStateDatabase = PetStateDatabase()
     private let headCenterFraction: CGFloat = {
@@ -495,6 +508,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     private var panel: NSPanel!
     private var usageView: UsageView!
     private var anchorTimer: Timer?
+    private var spaceObserver: NSObjectProtocol?
+    private var spaceTransition: SpaceTransition?
     private var lastAnchorCheck = -Double.infinity
     private var followUntil = -Double.infinity
     private var lastPetFrame: NSRect?
@@ -513,6 +528,13 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         client.onState = { [weak self] state in
             self?.usageView.state = state
         }
+        spaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.activeSpaceDidChange()
+        }
         anchorTimer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
             self?.trackPet()
         }
@@ -523,6 +545,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         anchorTimer?.invalidate()
+        if let spaceObserver { NSWorkspace.shared.notificationCenter.removeObserver(spaceObserver) }
         client.stop()
     }
 
@@ -541,16 +564,24 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         panel.ignoresMouseEvents = true
         panel.hidesOnDeactivate = false
-        panel.animationBehavior = .utilityWindow
+        panel.animationBehavior = .none
 
         usageView = UsageView(frame: NSRect(origin: .zero, size: size))
         panel.contentView = usageView
         panel.orderOut(nil)
     }
 
+    private func activeSpaceDidChange() {
+        panel.alphaValue = 0
+        overlayAnchor = nil
+        lastPointer = nil
+        followUntil = -Double.infinity
+        spaceTransition = SpaceTransition(settleAfter: ProcessInfo.processInfo.systemUptime + 0.3)
+    }
+
     private func trackPet() {
         let now = ProcessInfo.processInfo.systemUptime
-        if let lastPetFrame {
+        if spaceTransition == nil, let lastPetFrame {
             let pointer = NSEvent.mouseLocation
             let hitArea = lastPetFrame.insetBy(dx: -8, dy: -8)
             if NSEvent.pressedMouseButtons & 1 != 0,
@@ -564,9 +595,20 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         // In the idle path, avoid asking WindowServer for a window list every timer tick.
-        guard now < followUntil || now - lastAnchorCheck >= 1 else { return }
+        if let spaceTransition {
+            guard now >= spaceTransition.settleAfter else { return }
+        } else if now >= followUntil, now - lastAnchorCheck < 1 {
+            return
+        }
         lastAnchorCheck = now
-        let petFrame = petFrame()
+        let petFrame = petFrame(usesDragDisplacement: now < followUntil)
+        if var transition = spaceTransition {
+            guard transition.isSettled(frame: petFrame, now: now) else {
+                spaceTransition = transition
+                return
+            }
+            spaceTransition = nil
+        }
         lastPetFrame = petFrame
         guard let petFrame else {
             if panel.isVisible {
@@ -582,13 +624,14 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         if abs(panel.frame.origin.x - target.x) > 1 || abs(panel.frame.origin.y - target.y) > 1 {
             panel.setFrameOrigin(target)
         }
+        if panel.alphaValue == 0 { panel.alphaValue = 1 }
         if !panel.isVisible {
             panel.orderFrontRegardless()
             client.start()
         }
     }
 
-    private func petFrame() -> NSRect? {
+    private func petFrame(usesDragDisplacement: Bool) -> NSRect? {
         let apps = NSRunningApplication.runningApplications(withBundleIdentifier: "com.openai.codex")
         guard !apps.isEmpty else {
             overlayAnchor = nil
@@ -650,8 +693,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             overlayAnchor = nil
             return savedPetFrame
         }
-        // Native dragging moves the window before Codex saves the new mascot position.
-        if let anchor = overlayAnchor,
+        // During a native drag the window leads the persisted position. A Space
+        // animation can also move the window, so ignore deltas outside a drag.
+        if usesDragDisplacement, let anchor = overlayAnchor,
            anchor.windowID == overlay.id,
            anchor.windowFrame.size == overlay.frame.size,
            anchor.savedPetFrame == savedPetFrame {
