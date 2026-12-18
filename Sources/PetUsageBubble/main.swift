@@ -486,10 +486,17 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private struct SpaceTransition {
-        let settleAfter: TimeInterval
-        var sample: (frame: NSRect?, time: TimeInterval)?
+        let startedAt: TimeInterval
+        var sample: (frame: NSRect, time: TimeInterval)?
 
-        mutating func isSettled(frame: NSRect?, now: TimeInterval) -> Bool {
+        var settleAfter: TimeInterval { startedAt + 0.3 }
+
+        mutating func canResume(frame: NSRect?, now: TimeInterval) -> Bool {
+            if now >= startedAt + 1.5 { return true }
+            guard let frame else {
+                sample = nil
+                return false
+            }
             if let sample, sample.frame == frame {
                 return now - sample.time >= 0.08
             }
@@ -572,11 +579,12 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func activeSpaceDidChange() {
-        panel.alphaValue = 0
+        // Remove the window from its old Space so it can be ordered into the new one.
+        panel.orderOut(nil)
         overlayAnchor = nil
         lastPointer = nil
         followUntil = -Double.infinity
-        spaceTransition = SpaceTransition(settleAfter: ProcessInfo.processInfo.systemUptime + 0.3)
+        spaceTransition = SpaceTransition(startedAt: ProcessInfo.processInfo.systemUptime)
     }
 
     private func trackPet() {
@@ -601,9 +609,12 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         lastAnchorCheck = now
-        let petFrame = petFrame(usesDragDisplacement: now < followUntil)
+        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        let windows = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]]
+        let petFrame = petFrame(windows: windows ?? [], usesDragDisplacement: now < followUntil)
+        let isResuming = spaceTransition != nil
         if var transition = spaceTransition {
-            guard transition.isSettled(frame: petFrame, now: now) else {
+            guard transition.canResume(frame: petFrame, now: now) else {
                 spaceTransition = transition
                 return
             }
@@ -611,10 +622,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         lastPetFrame = petFrame
         guard let petFrame else {
-            if panel.isVisible {
-                panel.orderOut(nil)
-                client.stop()
-            }
+            if panel.isVisible { panel.orderOut(nil) }
+            client.stop()
             return
         }
         let target = NSPoint(
@@ -624,14 +633,18 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         if abs(panel.frame.origin.x - target.x) > 1 || abs(panel.frame.origin.y - target.y) > 1 {
             panel.setFrameOrigin(target)
         }
-        if panel.alphaValue == 0 { panel.alphaValue = 1 }
-        if !panel.isVisible {
+        // isVisible can stay true even when WindowServer has left the panel off-screen.
+        let isPanelOnScreen = windows?.contains {
+            ($0[kCGWindowNumber as String] as? NSNumber)?.intValue == panel.windowNumber
+        }
+        if isResuming || !panel.isVisible || !panel.isOnActiveSpace || isPanelOnScreen == false {
+            if panel.isVisible { panel.orderOut(nil) }
             panel.orderFrontRegardless()
             client.start()
         }
     }
 
-    private func petFrame(usesDragDisplacement: Bool) -> NSRect? {
+    private func petFrame(windows: [[String: Any]], usesDragDisplacement: Bool) -> NSRect? {
         let apps = NSRunningApplication.runningApplications(withBundleIdentifier: "com.openai.codex")
         guard !apps.isEmpty else {
             overlayAnchor = nil
@@ -642,41 +655,38 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             return nil
         }
 
-        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
         guard let primary = NSScreen.screens.first else { return nil }
         var overlay: (id: CGWindowID, frame: CGRect)?
         if let snapshot = petStateDatabase.read() { databaseSnapshot = snapshot }
 
-        if let windows = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] {
-            for window in windows {
-                guard let pid = (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
-                      apps.contains(where: { $0.processIdentifier == pid }),
-                      (window[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue == true,
-                      ((window[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 0) > 0.01,
-                      let bounds = window[kCGWindowBounds as String] as? [String: Any],
-                      let cgFrame = CGRect(dictionaryRepresentation: bounds as CFDictionary) else { continue }
+        for window in windows {
+            guard let pid = (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  apps.contains(where: { $0.processIdentifier == pid }),
+                  (window[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue == true,
+                  ((window[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 0) > 0.01,
+                  let bounds = window[kCGWindowBounds as String] as? [String: Any],
+                  let cgFrame = CGRect(dictionaryRepresentation: bounds as CFDictionary) else { continue }
 
-                let layer = (window[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            let layer = (window[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
 
-                if layer == 3, cgFrame.width > 300, cgFrame.height > 300,
-                   let id = (window[kCGWindowNumber as String] as? NSNumber)?.uint32Value {
-                    if overlay == nil { overlay = (id, cgFrame) }
-                    continue
-                }
-
-                // Older builds exposed the pet as its own compact layer-2 window.
-                guard layer == 2,
-                      cgFrame.width >= 120, cgFrame.width <= 240,
-                      cgFrame.height >= 120, cgFrame.height <= 260 else { continue }
-
-                overlayAnchor = nil
-                return NSRect(
-                    x: cgFrame.minX,
-                    y: primary.frame.maxY - cgFrame.maxY,
-                    width: cgFrame.width,
-                    height: cgFrame.height
-                )
+            if layer == 3, cgFrame.width > 300, cgFrame.height > 300,
+               let id = (window[kCGWindowNumber as String] as? NSNumber)?.uint32Value {
+                if overlay == nil { overlay = (id, cgFrame) }
+                continue
             }
+
+            // Older builds exposed the pet as its own compact layer-2 window.
+            guard layer == 2,
+                  cgFrame.width >= 120, cgFrame.width <= 240,
+                  cgFrame.height >= 120, cgFrame.height <= 260 else { continue }
+
+            overlayAnchor = nil
+            return NSRect(
+                x: cgFrame.minX,
+                y: primary.frame.maxY - cgFrame.maxY,
+                width: cgFrame.width,
+                height: cgFrame.height
+            )
         }
 
         let savedPetFrame: NSRect?
